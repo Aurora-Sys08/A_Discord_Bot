@@ -16,13 +16,20 @@ id_g = os.getenv("guildmy")
 class Potanium(commands.Bot):
 
     async def setup_hook(self):
-        try:
-            await self.load_extension("cogs.Moderation")
-            MY_GUILD = discord.Object(id=id_g)
-            bot.tree.copy_global_to(guild=MY_GUILD)
-            await self.tree.sync(guild=MY_GUILD)
-        except Exception as e :
-            print(e)
+        await self.load_extension("cogs.Moderation")
+        await self.load_extension("cogs.Utilities")
+
+        if id_g:
+            target_guild = discord.Object(id=int(id_g))
+            self.tree.copy_global_to(guild=target_guild)
+            synced_commands = await self.tree.sync(guild=target_guild)
+            print(f"Synced {len(synced_commands)} slash commands to the configured server.")
+        else:
+            synced_commands = await self.tree.sync()
+            print(
+                f"Synced {len(synced_commands)} slash commands globally. "
+                "slash commands time leta hain bhai."
+            )
 
 bot = Potanium(command_prefix="--", intents=intents)
 bot_token = os.getenv("TOKEN")
