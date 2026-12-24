@@ -22,7 +22,7 @@ class Moderation(commands.Cog):
         embed_kick.set_thumbnail(url=f"{user.display_avatar.url}")
         embed_kick.add_field(value=f"\t<:bullet:1585188728928739328> {user.global_name}" ,name="Name :")
         embed_kick.add_field(value=f"\t<:bullet:1585188728928739328> {user.joined_at.strftime("%d/%m/%y")}" ,name="Date Joined :")
-        # await user.kick(reason=f"{interaction.author.name} kicked {user.name}")
+        await user.kick(reason=f"{interaction.author.name} kicked {user.name}")
         await interaction.send(embed=embed_kick)
 
     @commands.hybrid_command(name="ban", description="Potanium bans the user!")
@@ -45,10 +45,10 @@ class Moderation(commands.Cog):
                 name="Messages Deleted :",
                 value=f"\t<:bullet:1585188728928739328> {delete_days} day(s)",
             )
-            # await user.ban(
-            #     reason=f"{interaction.author.name} banned {user.name}",
-            #     delete_message_seconds=delete_days * 86400,
-            # )
+            await user.ban(
+                 reason=f"{interaction.author.name} banned {user.name}",
+                 delete_message_seconds=delete_days * 86400,
+            )
             await interaction.send(embed=embed_ban)
 
     @commands.hybrid_command(name="timeout", description="Potanium times out the user!")
@@ -76,10 +76,10 @@ class Moderation(commands.Cog):
             name="Duration :",
             value=f"\t<:bullet:1585188728928739328> {minutes} min(s)",
         )
-        #  await user.timeout(
-        #     timedelta(minutes=minutes),
-        #     reason=f"{interaction.author.name} timed out {user.name} for {minutes}m",
-        # )
+        await user.timeout(
+             timedelta(minutes=minutes),
+             reason=f"{interaction.author.name} timed out {user.name} for {minutes}m",
+        )
         await interaction.send(embed=embed_timeout)
 
         
