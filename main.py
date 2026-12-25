@@ -1,9 +1,38 @@
+import json
+import os
+from pathlib import Path
+
 import discord
 from discord.ext import commands,tasks
 from dotenv import load_dotenv
-import os
 
 load_dotenv()
+
+DEFAULT_PREFIX = "--"
+PREFIXES_PATH = Path(__file__).with_name("prefixes.json")
+
+
+def _load_prefixes() -> dict[str, str]:
+    try:
+        data = json.loads(PREFIXES_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {
+                str(k): str(v) for k, v in data.items() if isinstance(v, str) and v
+            }
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        pass
+    return {}
+
+
+def _save_prefixes(prefixes: dict[str, str]) -> None:
+    tmp_path = PREFIXES_PATH.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(prefixes, indent=2), encoding="utf-8")
+    os.replace(tmp_path, PREFIXES_PATH)
+
+
+def _get_prefix(bot: "Potanium", message: discord.Message):
+    prefix = bot.get_guild_prefix(message.guild.id) if message.guild else DEFAULT_PREFIX
+    return commands.when_mentioned_or(prefix)(bot, message)
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -17,6 +46,18 @@ class Potanium(commands.Bot):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._cleaned_guild_dupes = False
+        self.prefixes: dict[str, str] = _load_prefixes()
+
+    def get_guild_prefix(self, guild_id: int) -> str:
+        return self.prefixes.get(str(guild_id), DEFAULT_PREFIX)
+
+    def set_guild_prefix(self, guild_id: int, prefix: str) -> None:
+        key = str(guild_id)
+        if prefix == DEFAULT_PREFIX:
+            self.prefixes.pop(key, None)
+        else:
+            self.prefixes[key] = prefix
+        _save_prefixes(self.prefixes)
 
     async def setup_hook(self):
         await self.load_extension("cogs.Moderation")
@@ -59,6 +100,6 @@ class Potanium(commands.Bot):
             except discord.HTTPException as exc:
                 print(f"Could not clear guild commands in {guild.name}: {exc}")
 
-bot = Potanium(command_prefix="--", intents=intents)
+bot = Potanium(command_prefix=_get_prefix, intents=intents)
 bot_token = os.getenv("TOKEN")
 bot.run(bot_token)

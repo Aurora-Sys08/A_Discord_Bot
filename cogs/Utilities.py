@@ -946,6 +946,73 @@ class Utilities(commands.Cog):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
+    @commands.hybrid_command(
+        name="prefix",
+        description="View or change the bot's command prefix for this server (admin only)",
+    )
+    @app_commands.guild_only()
+    @commands.guild_only()
+    @app_commands.describe(
+        new_prefix="New prefix (1-5 characters, no spaces, cannot start with /)"
+    )
+    async def prefix(self, ctx: commands.Context, new_prefix: str | None = None):
+        guild = ctx.guild
+        if guild is None or not isinstance(ctx.author, discord.Member):
+            await ctx.send("This command can only be used in a server.")
+            return
+
+        current = self.bot.get_guild_prefix(guild.id)
+        if new_prefix is None:
+            await ctx.send(
+                f"Current prefix for **{guild.name}**: `{current}` "
+                f"(you can also mention me or use `/` commands).",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        if not (
+            ctx.author.id == guild.owner_id
+            or ctx.author.guild_permissions.administrator
+        ):
+            await ctx.send(
+                "Only server administrators can change the bot prefix.",
+                ephemeral=True,
+            )
+            return
+
+        normalized = new_prefix.strip()
+        if not 1 <= len(normalized) <= 5:
+            await ctx.send(
+                "Prefix must be between `1` and `5` characters.",
+                ephemeral=True,
+            )
+            return
+        if any(ch.isspace() for ch in normalized):
+            await ctx.send(
+                "Prefix cannot contain spaces.",
+                ephemeral=True,
+            )
+            return
+        if normalized.startswith("/"):
+            await ctx.send(
+                "Prefix cannot start with `/` (reserved for slash commands).",
+                ephemeral=True,
+            )
+            return
+        if "`" in normalized:
+            await ctx.send(
+                "Prefix cannot contain backticks.",
+                ephemeral=True,
+            )
+            return
+
+        self.bot.set_guild_prefix(guild.id, normalized)
+        await ctx.send(
+            f"Prefix updated from `{current}` to `{normalized}`.\n"
+            f"Example: `{normalized}ping` (or `/ping`).",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(Utilities(bot))
