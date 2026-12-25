@@ -9,11 +9,6 @@ class Moderation(commands.Cog):
     def __init__(self , bot):
         self.bot = bot
 
-    @commands.hybrid_command(name="ban", description="Starts a countdown and fires potanium at the user,destroying them in single hit and banning them")
-    async def ban(self, interaction:discord.Interaction ,user: discord.Member):
-        await interaction.response.defer(ephemeral=True)
-        
-
     @commands.hybrid_command(name="kick", description="Potanium kicks off the user!")
     async def kick(self, interaction: commands.Context, user: discord.Member):
         embed_kick = discord.Embed(description=f"{user.mention} has been kicked!" , 
