@@ -47,6 +47,7 @@ class Potanium(commands.Bot):
         super().__init__(*args, **kwargs)
         self._cleaned_guild_dupes = False
         self.prefixes: dict[str, str] = _load_prefixes()
+        self.se ={}  # All emojis of bot :D
 
     def get_guild_prefix(self, guild_id: int) -> str:
         return self.prefixes.get(str(guild_id), DEFAULT_PREFIX)
@@ -60,6 +61,9 @@ class Potanium(commands.Bot):
         _save_prefixes(self.prefixes)
 
     async def setup_hook(self):
+
+        emojis = await self.fetch_application_emojis()
+        self.se = {emoji.name : emoji for emoji in emojis}
         await self.load_extension("cogs.Moderation")
         await self.load_extension("cogs.Utilities")
         await self.load_extension("cogs.Music")
