@@ -10,7 +10,7 @@ from pathlib import Path
 
 
 _DEFAULT_WARNS_FILE = (
-    Path(__file__).resolve().parent.parent.parent / "database" / "warns.json"
+    Path(__file__).resolve().parent.parent / "database" / "warns.json"
 )
 WARNS_FILE = Path(os.getenv("warns") or _DEFAULT_WARNS_FILE)
 

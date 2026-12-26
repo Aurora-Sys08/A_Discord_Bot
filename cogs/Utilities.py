@@ -1006,7 +1006,16 @@ class Utilities(commands.Cog):
             )
             return
 
-        self.bot.set_guild_prefix(guild.id, normalized)
+        try:
+            self.bot.set_guild_prefix(guild.id, normalized)
+        except OSError as exc:
+            await ctx.send(
+                f"Failed to save the new prefix: `{exc}`",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
         await ctx.send(
             f"Prefix updated from `{current}` to `{normalized}`.\n"
             f"Example: `{normalized}ping` (or `/ping`).",

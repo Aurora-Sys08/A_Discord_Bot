@@ -20,7 +20,6 @@ _VOLUME_STEP = 10
 _RECOMMENDED_COUNT = 5
 _RECENT_HISTORY_LIMIT = 25
 _MAX_AUTO_ERRORS = 3
-_LIVE_UPDATE_INTERVAL = 8
 
 _SEARCH_SOURCES: dict[str, wavelink.TrackSource] = {
     "ytmsearch": wavelink.TrackSource.YouTubeMusic,
@@ -535,7 +534,6 @@ class Music(commands.Cog):
         self._rec_tasks: dict[int, asyncio.Task[None]] = {}
         self._recent_keys: dict[int, deque[str]] = {}
         self._auto_errors: dict[int, int] = {}
-        self._live_tasks: dict[int, asyncio.Task[None]] = {}
         self._repost_on_start: set[int] = set()
 
     async def cog_load(self) -> None:
@@ -551,9 +549,6 @@ class Music(commands.Cog):
         if self._connect_task is not None and not self._connect_task.done():
             self._connect_task.cancel()
         for task in list(self._rec_tasks.values()):
-            if not task.done():
-                task.cancel()
-        for task in list(self._live_tasks.values()):
             if not task.done():
                 task.cancel()
         for guild_id in list(self._dashboards):
@@ -577,7 +572,6 @@ class Music(commands.Cog):
         self._rec_tasks.clear()
         self._recent_keys.clear()
         self._auto_errors.clear()
-        self._live_tasks.clear()
         self._repost_on_start.clear()
 
     async def _connect_node(self) -> None:
@@ -615,38 +609,7 @@ class Music(commands.Cog):
             "Check `LAVALINK_URI` / `LAVALINK_PASSWORD` in `.env`."
         )
 
-    def _stop_live_updater(self, guild_id: int) -> None:
-        task = self._live_tasks.pop(guild_id, None)
-        if task is not None and not task.done():
-            task.cancel()
-
-    def _ensure_live_updater(self, guild: discord.Guild) -> None:
-        existing = self._live_tasks.get(guild.id)
-        if existing is not None and not existing.done():
-            return
-
-        async def _tick() -> None:
-            try:
-                while guild.id in self._dashboards:
-                    await asyncio.sleep(_LIVE_UPDATE_INTERVAL)
-                    if guild.id not in self._dashboards:
-                        break
-                    vc = guild.voice_client
-                    if not isinstance(vc, wavelink.Player) or not vc.connected:
-                        break
-                    if vc.current is None or vc.paused:
-                        continue
-                    await self._refresh_dashboard(guild)
-            except asyncio.CancelledError:
-                return
-            finally:
-                if self._live_tasks.get(guild.id) is asyncio.current_task():
-                    self._live_tasks.pop(guild.id, None)
-
-        self._live_tasks[guild.id] = asyncio.create_task(_tick())
-
     def _clear_guild_recs(self, guild_id: int) -> None:
-        self._stop_live_updater(guild_id)
         self._repost_on_start.discard(guild_id)
         task = self._rec_tasks.pop(guild_id, None)
         if task is not None and not task.done():
@@ -999,8 +962,6 @@ class Music(commands.Cog):
         if not force_new and guild.id in self._dashboards:
             await self._refresh_dashboard(guild)
             if guild.id in self._dashboards:
-                if player is not None and player.current is not None:
-                    self._ensure_live_updater(guild)
                 return
 
         old_ref = self._dashboards.get(guild.id) if force_new else None
@@ -1019,16 +980,12 @@ class Music(commands.Cog):
             view.stop()
             return
 
-        # Swap reference first so the live updater never edits a deleted message.
         self._dashboards[guild.id] = (channel.id, msg.id)
         self._dashboard_views[guild.id] = view
         self._home_channels[guild.id] = channel.id
 
         if old_ref is not None:
             await self._delete_dashboard_message(guild, old_ref, old_view)
-
-        if player is not None and player.current is not None:
-            self._ensure_live_updater(guild)
 
     @commands.Cog.listener()
     async def on_wavelink_node_ready(
