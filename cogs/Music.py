@@ -11,6 +11,9 @@ import wavelink
 _IDLE_TIMEOUT_SECONDS = 180
 _MAX_QUEUE_SIZE = 100
 _DEFAULT_VOLUME = 50
+_MIN_VOLUME = 0
+_MAX_VOLUME = 150
+_VOLUME_STEP = 10
 
 _SEARCH_SOURCES: dict[str, wavelink.TrackSource] = {
     "ytmsearch": wavelink.TrackSource.YouTubeMusic,
@@ -20,6 +23,25 @@ _SEARCH_SOURCES: dict[str, wavelink.TrackSource] = {
     "scsearch": wavelink.TrackSource.SoundCloud,
     "sc": wavelink.TrackSource.SoundCloud,
 }
+
+_LOOP_LABELS: dict[wavelink.QueueMode, str] = {
+    wavelink.QueueMode.normal: "Off",
+    wavelink.QueueMode.loop: "Track",
+    wavelink.QueueMode.loop_all: "Queue",
+}
+
+_LOOP_CYCLE: dict[wavelink.QueueMode, wavelink.QueueMode] = {
+    wavelink.QueueMode.normal: wavelink.QueueMode.loop,
+    wavelink.QueueMode.loop: wavelink.QueueMode.loop_all,
+    wavelink.QueueMode.loop_all: wavelink.QueueMode.normal,
+}
+
+_MessageableChannel = (
+    discord.TextChannel
+    | discord.Thread
+    | discord.VoiceChannel
+    | discord.StageChannel
+)
 
 
 def _is_http_url(text: str) -> bool:
@@ -39,6 +61,15 @@ def _format_ms(milliseconds: int | None) -> str:
     if hours:
         return f"{hours}:{minutes:02d}:{seconds:02d}"
     return f"{minutes}:{seconds:02d}"
+
+
+def _progress_bar(position_ms: int, length_ms: int, segments: int = 12) -> str:
+    if length_ms <= 0:
+        return "🔴 LIVE"
+    ratio = min(1.0, max(0.0, position_ms / length_ms))
+    index = min(segments - 1, int(ratio * segments))
+    bar = "─" * index + "●" + "─" * (segments - index - 1)
+    return f"`{bar}` `{_format_ms(position_ms)} / {_format_ms(length_ms)}`"
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -69,6 +100,391 @@ def _resolve_search_source() -> wavelink.TrackSource:
     return _SEARCH_SOURCES.get(raw, wavelink.TrackSource.YouTubeMusic)
 
 
+def _app_emoji(
+    bot: commands.Bot, name: str, fallback: str
+) -> discord.Emoji | str:
+    se = getattr(bot, "se", None)
+    if isinstance(se, dict):
+        emoji = se.get(name)
+        if emoji is not None:
+            return emoji
+    return fallback
+
+
+def _is_same_track(a: wavelink.Playable | None, b: wavelink.Playable | None) -> bool:
+    if a is None or b is None:
+        return False
+    if a is b:
+        return True
+    if getattr(a, "encoded", None) and a.encoded == getattr(b, "encoded", None):
+        return True
+    return bool(getattr(a, "uri", None) and a.uri == getattr(b, "uri", None))
+
+
+def _has_previous_track(player: wavelink.Player | None) -> bool:
+    if not isinstance(player, wavelink.Player) or player.queue.history is None:
+        return False
+    history = player.queue.history
+    if len(history) == 0:
+        return False
+    if len(history) == 1 and _is_same_track(history[-1], player.current):
+        return False
+    return True
+
+
+def _pop_previous_track(player: wavelink.Player) -> wavelink.Playable | None:
+    history = player.queue.history
+    if history is None or len(history) == 0:
+        return None
+    if _is_same_track(history[-1], player.current):
+        if len(history) < 2:
+            return None
+        history.get_at(len(history) - 1)
+    return history.get_at(len(history) - 1)
+
+
+def _format_queue_lines(
+    tracks: list[wavelink.Playable],
+    *,
+    limit: int = 1024,
+    max_items: int | None = None,
+) -> str:
+    if not tracks:
+        return "Queue is empty."
+    total = len(tracks)
+    shown = tracks[:max_items] if max_items is not None else tracks
+    lines: list[str] = []
+    used = 0
+    for idx, track in enumerate(shown, start=1):
+        dur = "Live" if track.is_stream else _format_ms(track.length)
+        line = f"**{idx}.** {_track_link(track)} (`{dur}`)"
+        remaining = total - idx
+        suffix = f"\n...and {remaining} more track(s)" if remaining > 0 else ""
+        addition = (1 if lines else 0) + len(line)
+        if used + addition + len(suffix) > limit:
+            fallback = f"...and {total - idx + 1} more track(s)"
+            if lines and used + 1 + len(fallback) <= limit:
+                lines.append(fallback)
+            break
+        lines.append(line)
+        used += addition
+    else:
+        remaining = total - len(shown)
+        if remaining > 0:
+            fallback = f"...and {remaining} more track(s)"
+            if used + 1 + len(fallback) <= limit:
+                lines.append(fallback)
+    return "\n".join(lines)
+
+
+class AddSongModal(discord.ui.Modal, title="Add song to queue"):
+    query = discord.ui.TextInput(
+        label="Song name or URL",
+        placeholder="e.g. Blinding Lights or a YouTube / SoundCloud link",
+        min_length=1,
+        max_length=250,
+    )
+
+    def __init__(self, cog: "Music", guild_id: int):
+        super().__init__()
+        self.cog = cog
+        self.guild_id = guild_id
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        if guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                "This dashboard can only be used in a server.", ephemeral=True
+            )
+            return
+
+        if not self.cog._is_node_ready():
+            await interaction.response.send_message(
+                self.cog._node_error_message(), ephemeral=True
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+
+        player, err = await self.cog._ensure_player_for_member(
+            guild, interaction.user
+        )
+        if player is None:
+            await interaction.followup.send(err or "Could not join voice.", ephemeral=True)
+            return
+
+        message, embed = await self.cog._search_and_enqueue(
+            guild=guild,
+            player=player,
+            query=self.query.value,
+            requester_name=interaction.user.display_name,
+            home_channel_id=interaction.channel_id,
+        )
+        if embed is not None:
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        else:
+            await interaction.followup.send(
+                message or "Updated playback.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        await self.cog._refresh_dashboard(guild)
+
+
+class MusicDashboardView(discord.ui.View):
+    def __init__(self, cog: "Music", guild_id: int):
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.guild_id = guild_id
+
+    def sync_state(self, player: wavelink.Player | None) -> None:
+        connected = isinstance(player, wavelink.Player) and bool(player.connected)
+        active = connected and player.current is not None
+
+        self.prev_track.emoji = _app_emoji(self.cog.bot, "music_prev", "⏮️")
+        self.prev_track.disabled = not (connected and _has_previous_track(player))
+
+        if active and player is not None and player.paused:
+            self.toggle_pause.label = "Resume"
+            self.toggle_pause.emoji = _app_emoji(self.cog.bot, "music_play", "▶️")
+            self.toggle_pause.style = discord.ButtonStyle.success
+        else:
+            self.toggle_pause.label = "Pause"
+            self.toggle_pause.emoji = _app_emoji(self.cog.bot, "music_pause", "⏸️")
+            self.toggle_pause.style = discord.ButtonStyle.primary
+        self.toggle_pause.disabled = not active
+
+        self.skip_track.emoji = _app_emoji(self.cog.bot, "music_next", "⏭️")
+        self.skip_track.disabled = not active
+
+        self.stop_player.disabled = not connected
+
+        self.show_queue.emoji = _app_emoji(self.cog.bot, "music_list", "📋")
+        self.show_queue.disabled = not (
+            connected
+            and player is not None
+            and (player.current is not None or not player.queue.is_empty)
+        )
+
+        self.loop_mode.disabled = not connected
+        if connected and player is not None:
+            self.loop_mode.label = f"Loop: {_LOOP_LABELS.get(player.queue.mode, 'Off')}"
+            self.loop_mode.style = (
+                discord.ButtonStyle.primary
+                if player.queue.mode is not wavelink.QueueMode.normal
+                else discord.ButtonStyle.secondary
+            )
+        else:
+            self.loop_mode.label = "Loop: Off"
+            self.loop_mode.style = discord.ButtonStyle.secondary
+
+        self.shuffle_queue.disabled = not (
+            connected and player is not None and len(player.queue) >= 2
+        )
+        self.volume_down.disabled = not connected or (
+            player is not None and player.volume <= _MIN_VOLUME
+        )
+        self.volume_up.disabled = not connected or (
+            player is not None and player.volume >= _MAX_VOLUME
+        )
+        self.add_song.disabled = False
+
+    def disable_all(self) -> None:
+        for child in self.children:
+            if isinstance(child, discord.ui.Button):
+                child.disabled = True
+
+    def _get_player(self, guild: discord.Guild | None) -> wavelink.Player | None:
+        if guild is None:
+            return None
+        vc = guild.voice_client
+        return vc if isinstance(vc, wavelink.Player) else None
+
+    async def _require_same_voice(
+        self, interaction: discord.Interaction
+    ) -> wavelink.Player | None:
+        guild = interaction.guild
+        if guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                "This dashboard only works in a server.", ephemeral=True
+            )
+            return None
+        player = self._get_player(guild)
+        if player is None or not player.connected:
+            await interaction.response.send_message(
+                "I'm not connected to a voice channel right now.", ephemeral=True
+            )
+            return None
+        user_voice = interaction.user.voice
+        if user_voice is None or user_voice.channel != player.channel:
+            await interaction.response.send_message(
+                "Join my voice channel to use playback controls.", ephemeral=True
+            )
+            return None
+        return player
+
+    async def _update_interaction(
+        self, interaction: discord.Interaction, player: wavelink.Player | None
+    ) -> None:
+        guild = interaction.guild
+        if guild is None:
+            return
+        self.sync_state(player)
+        embed = self.cog._build_dashboard_embed(guild, player)
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    @discord.ui.button(
+        label="Prev", emoji="⏮️", style=discord.ButtonStyle.secondary, row=0
+    )
+    async def prev_track(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        player = await self._require_same_voice(interaction)
+        if player is None:
+            return
+        previous = _pop_previous_track(player)
+        if previous is None:
+            await interaction.response.send_message(
+                "No previous track in history yet.", ephemeral=True
+            )
+            return
+        if player.current is not None:
+            player.queue.put_at(0, player.current)
+        await player.play(previous, paused=False)
+        await self._update_interaction(interaction, player)
+
+    @discord.ui.button(
+        label="Pause", emoji="⏸️", style=discord.ButtonStyle.primary, row=0
+    )
+    async def toggle_pause(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        player = await self._require_same_voice(interaction)
+        if player is None:
+            return
+        if not (player.connected and player.current is not None):
+            await interaction.response.send_message(
+                "Nothing is playing right now.", ephemeral=True
+            )
+            return
+        await player.pause(not player.paused)
+        await self._update_interaction(interaction, player)
+
+    @discord.ui.button(
+        label="Next", emoji="⏭️", style=discord.ButtonStyle.secondary, row=0
+    )
+    async def skip_track(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        player = await self._require_same_voice(interaction)
+        if player is None:
+            return
+        if not (player.connected and player.current is not None):
+            await interaction.response.send_message(
+                "Nothing is playing right now.", ephemeral=True
+            )
+            return
+        await player.skip(force=True)
+        await self._update_interaction(interaction, player)
+
+    @discord.ui.button(
+        label="Stop", emoji="⏹️", style=discord.ButtonStyle.danger, row=0
+    )
+    async def stop_player(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        player = await self._require_same_voice(interaction)
+        if player is None:
+            return
+        await self.cog._stop_and_disconnect(interaction.guild, player)
+        await self._update_interaction(interaction, None)
+
+    @discord.ui.button(
+        label="Queue", emoji="📋", style=discord.ButtonStyle.secondary, row=0
+    )
+    async def show_queue(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        guild = interaction.guild
+        player = self._get_player(guild)
+        if guild is None or player is None or (
+            player.current is None and player.queue.is_empty
+        ):
+            await interaction.response.send_message(
+                "The queue is empty.", ephemeral=True
+            )
+            return
+        embed = self.cog._build_queue_embed(guild, player)
+        await interaction.response.send_message(
+            embed=embed,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @discord.ui.button(
+        label="Loop: Off", emoji="🔁", style=discord.ButtonStyle.secondary, row=1
+    )
+    async def loop_mode(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        player = await self._require_same_voice(interaction)
+        if player is None:
+            return
+        player.queue.mode = _LOOP_CYCLE.get(
+            player.queue.mode, wavelink.QueueMode.normal
+        )
+        await self._update_interaction(interaction, player)
+
+    @discord.ui.button(
+        label="Shuffle", emoji="🔀", style=discord.ButtonStyle.secondary, row=1
+    )
+    async def shuffle_queue(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        player = await self._require_same_voice(interaction)
+        if player is None:
+            return
+        if len(player.queue) < 2:
+            await interaction.response.send_message(
+                "Need at least 2 queued tracks to shuffle.", ephemeral=True
+            )
+            return
+        player.queue.shuffle()
+        await self._update_interaction(interaction, player)
+
+    @discord.ui.button(
+        label="-10%", emoji="🔉", style=discord.ButtonStyle.secondary, row=1
+    )
+    async def volume_down(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        player = await self._require_same_voice(interaction)
+        if player is None:
+            return
+        await player.set_volume(max(_MIN_VOLUME, player.volume - _VOLUME_STEP))
+        await self._update_interaction(interaction, player)
+
+    @discord.ui.button(
+        label="+10%", emoji="🔊", style=discord.ButtonStyle.secondary, row=1
+    )
+    async def volume_up(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        player = await self._require_same_voice(interaction)
+        if player is None:
+            return
+        await player.set_volume(min(_MAX_VOLUME, player.volume + _VOLUME_STEP))
+        await self._update_interaction(interaction, player)
+
+    @discord.ui.button(
+        label="Add Song", emoji="➕", style=discord.ButtonStyle.success, row=1
+    )
+    async def add_song(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await interaction.response.send_modal(AddSongModal(self.cog, self.guild_id))
+
+
 class Music(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -78,6 +494,8 @@ class Music(commands.Cog):
             and os.getenv("LAVALINK_PASSWORD", "").strip()
         )
         self._home_channels: dict[int, int] = {}
+        self._dashboards: dict[int, tuple[int, int]] = {}
+        self._dashboard_views: dict[int, MusicDashboardView] = {}
 
     async def cog_load(self) -> None:
         if not self._configured:
@@ -91,6 +509,10 @@ class Music(commands.Cog):
     async def cog_unload(self) -> None:
         if self._connect_task is not None and not self._connect_task.done():
             self._connect_task.cancel()
+        for guild_id in list(self._dashboards):
+            guild = self.bot.get_guild(guild_id)
+            if guild is not None:
+                await self._retire_dashboard(guild_id, guild)
         for guild in list(self.bot.guilds):
             vc = guild.voice_client
             if isinstance(vc, wavelink.Player):
@@ -101,6 +523,8 @@ class Music(commands.Cog):
         if wavelink.Pool.nodes:
             await wavelink.Pool.close()
         self._home_channels.clear()
+        self._dashboards.clear()
+        self._dashboard_views.clear()
 
     async def _connect_node(self) -> None:
         uri = os.getenv("LAVALINK_URI", "").strip()
@@ -118,6 +542,216 @@ class Music(commands.Cog):
         except Exception as exc:
             print(f"[Music] Failed to connect to Lavalink node ({uri}): {exc}")
 
+    def _is_node_ready(self) -> bool:
+        if not self._configured:
+            return False
+        return any(
+            node.status is wavelink.NodeStatus.CONNECTED
+            for node in wavelink.Pool.nodes.values()
+        )
+
+    def _node_error_message(self) -> str:
+        if not self._configured:
+            return (
+                "Music is not configured yet. Add `LAVALINK_URI` and "
+                "`LAVALINK_PASSWORD` to `.env` and restart the bot."
+            )
+        return (
+            "The Lavalink music server is currently offline or still connecting. "
+            "Check `LAVALINK_URI` / `LAVALINK_PASSWORD` in `.env`."
+        )
+
+    async def _stop_and_disconnect(
+        self, guild: discord.Guild | None, player: wavelink.Player
+    ) -> None:
+        player.queue.clear()
+        if guild is not None:
+            self._home_channels.pop(guild.id, None)
+        if player.connected:
+            try:
+                await player.skip(force=True)
+            except discord.HTTPException:
+                pass
+            try:
+                await player.pause(False)
+            except discord.HTTPException:
+                pass
+        await player.disconnect()
+
+    def _build_dashboard_embed(
+        self, guild: discord.Guild, player: wavelink.Player | None
+    ) -> discord.Embed:
+        active = (
+            isinstance(player, wavelink.Player)
+            and bool(player.connected)
+            and player.current is not None
+        )
+        if not active or player is None or player.current is None:
+            embed = discord.Embed(
+                title="Music Player · Idle",
+                description=(
+                    "Nothing is playing right now.\n"
+                    "Click **Add Song** below or use `/play <song>` to start!"
+                ),
+                color=discord.Colour.blurple(),
+            )
+            embed.set_footer(
+                text="Fallback commands always work: /play /pause /resume /skip /stop /queue"
+            )
+            return embed
+
+        track = player.current
+        state = "Paused" if player.paused else "Playing"
+        color = discord.Colour.orange() if player.paused else discord.Colour.green()
+        progress = (
+            "🔴 LIVE"
+            if track.is_stream
+            else _progress_bar(player.position, track.length)
+        )
+        embed = discord.Embed(
+            title=f"Music Player · {state}",
+            description=f"{_track_link(track)}\n{progress}",
+            color=color,
+        )
+        if track.author:
+            embed.add_field(
+                name="Artist", value=_truncate(track.author, 80), inline=True
+            )
+        embed.add_field(name="Volume", value=f"{player.volume}%", inline=True)
+        embed.add_field(
+            name="Loop",
+            value=_LOOP_LABELS.get(player.queue.mode, "Off"),
+            inline=True,
+        )
+        if not player.queue.is_empty:
+            upcoming = list(player.queue)
+            embed.add_field(
+                name=f"Up next ({len(upcoming)})",
+                value=_format_queue_lines(upcoming, max_items=5),
+                inline=False,
+            )
+        if track.artwork and _is_http_url(track.artwork):
+            embed.set_thumbnail(url=track.artwork)
+        embed.set_footer(
+            text=(
+                f"Requested by {_get_requester(track)} · "
+                "Commands also work: /play /pause /resume /skip /stop /queue"
+            )
+        )
+        return embed
+
+    def _build_queue_embed(
+        self, guild: discord.Guild, player: wavelink.Player
+    ) -> discord.Embed:
+        embed = discord.Embed(
+            title=f"Music queue: {guild.name}",
+            color=discord.Colour.blurple(),
+        )
+        if player.current is not None:
+            dur = "Live" if player.current.is_stream else _format_ms(player.current.length)
+            embed.add_field(
+                name="Now playing",
+                value=f"{_track_link(player.current)} (`{dur}`)",
+                inline=False,
+            )
+        if not player.queue.is_empty:
+            upcoming = list(player.queue)
+            embed.add_field(
+                name=f"Up next ({len(upcoming)})",
+                value=_format_queue_lines(upcoming),
+                inline=False,
+            )
+        embed.set_footer(
+            text=(
+                f"Loop: {_LOOP_LABELS.get(player.queue.mode, 'Off')} · "
+                f"Max queue size: {_MAX_QUEUE_SIZE}"
+            )
+        )
+        return embed
+
+    async def _retire_dashboard(self, guild_id: int, guild: discord.Guild) -> None:
+        ref = self._dashboards.pop(guild_id, None)
+        old_view = self._dashboard_views.pop(guild_id, None)
+        if old_view is not None:
+            old_view.disable_all()
+            old_view.stop()
+        if ref is None:
+            return
+        channel_id, message_id = ref
+        channel = guild.get_channel(channel_id)
+        if not isinstance(channel, _MessageableChannel):
+            return
+        try:
+            msg = await channel.fetch_message(message_id)
+            if old_view is not None:
+                await msg.edit(view=old_view)
+        except discord.HTTPException:
+            pass
+
+    async def _refresh_dashboard(
+        self,
+        guild: discord.Guild,
+        *,
+        force_idle: bool = False,
+    ) -> None:
+        ref = self._dashboards.get(guild.id)
+        if ref is None:
+            return
+        channel_id, message_id = ref
+        channel = guild.get_channel(channel_id)
+        if not isinstance(channel, _MessageableChannel):
+            return
+        if force_idle:
+            player = None
+        else:
+            vc = guild.voice_client
+            player = vc if isinstance(vc, wavelink.Player) and vc.connected else None
+        view = self._dashboard_views.get(guild.id)
+        if view is None:
+            view = MusicDashboardView(self, guild.id)
+            self._dashboard_views[guild.id] = view
+        view.sync_state(player)
+        embed = self._build_dashboard_embed(guild, player)
+        try:
+            msg = await channel.fetch_message(message_id)
+            await msg.edit(embed=embed, view=view)
+        except discord.NotFound:
+            self._dashboards.pop(guild.id, None)
+        except discord.HTTPException:
+            pass
+
+    async def _send_or_update_dashboard(
+        self,
+        guild: discord.Guild,
+        channel: _MessageableChannel,
+        *,
+        force_new: bool = False,
+    ) -> None:
+        vc = guild.voice_client
+        player = vc if isinstance(vc, wavelink.Player) and vc.connected else None
+        if not force_new and guild.id in self._dashboards:
+            await self._refresh_dashboard(guild)
+            if guild.id in self._dashboards:
+                return
+
+        if force_new and guild.id in self._dashboards:
+            await self._retire_dashboard(guild.id, guild)
+
+        view = MusicDashboardView(self, guild.id)
+        view.sync_state(player)
+        embed = self._build_dashboard_embed(guild, player)
+        try:
+            msg = await channel.send(
+                embed=embed,
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            self._dashboards[guild.id] = (channel.id, msg.id)
+            self._dashboard_views[guild.id] = view
+            self._home_channels[guild.id] = channel.id
+        except discord.HTTPException:
+            view.stop()
+
     @commands.Cog.listener()
     async def on_wavelink_node_ready(
         self, payload: wavelink.NodeReadyEventPayload
@@ -131,50 +765,31 @@ class Music(commands.Cog):
         player = payload.player
         if player is None or player.guild is None:
             return
-        channel_id = self._home_channels.get(player.guild.id)
+        guild = player.guild
+        channel_id = self._home_channels.get(guild.id)
         if channel_id is None:
             return
-        channel = player.guild.get_channel(channel_id)
-        if not isinstance(
-            channel,
-            (
-                discord.TextChannel,
-                discord.Thread,
-                discord.VoiceChannel,
-                discord.StageChannel,
-            ),
-        ):
+        channel = guild.get_channel(channel_id)
+        if not isinstance(channel, _MessageableChannel):
             return
-        track = payload.track
-        embed = discord.Embed(
-            title="Now playing",
-            description=_track_link(track),
-            color=discord.Colour.green(),
-        )
-        embed.add_field(
-            name="Duration",
-            value="Live" if track.is_stream else _format_ms(track.length),
-            inline=True,
-        )
-        if track.author:
-            embed.add_field(
-                name="Artist", value=_truncate(track.author, 80), inline=True
-            )
-        embed.set_footer(text=f"Requested by {_get_requester(track)}")
-        if track.artwork and _is_http_url(track.artwork):
-            embed.set_thumbnail(url=track.artwork)
-        try:
-            await channel.send(
-                embed=embed, allowed_mentions=discord.AllowedMentions.none()
-            )
-        except discord.HTTPException:
-            pass
+        await self._send_or_update_dashboard(guild, channel, force_new=False)
+
+    @commands.Cog.listener()
+    async def on_wavelink_track_end(
+        self, payload: wavelink.TrackEndEventPayload
+    ) -> None:
+        player = payload.player
+        if player is None or player.guild is None:
+            return
+        if player.queue.is_empty and player.current is None:
+            await self._refresh_dashboard(player.guild)
 
     @commands.Cog.listener()
     async def on_wavelink_inactive_player(self, player: wavelink.Player) -> None:
-        if player.guild is not None:
-            self._home_channels.pop(player.guild.id, None)
-        await player.disconnect()
+        guild = player.guild
+        await self._stop_and_disconnect(guild, player)
+        if guild is not None:
+            await self._refresh_dashboard(guild, force_idle=True)
 
     @commands.Cog.listener()
     async def on_voice_state_update(
@@ -189,6 +804,7 @@ class Music(commands.Cog):
             return
         if member.id == me.id and before.channel is not None and after.channel is None:
             self._home_channels.pop(guild.id, None)
+            await self._refresh_dashboard(guild, force_idle=True)
             return
 
         vc = guild.voice_client
@@ -197,54 +813,25 @@ class Music(commands.Cog):
         if before.channel == vc.channel or after.channel == vc.channel:
             humans = [m for m in vc.channel.members if not m.bot]
             if not humans:
-                self._home_channels.pop(guild.id, None)
-                await vc.disconnect()
+                await self._stop_and_disconnect(guild, vc)
+                await self._refresh_dashboard(guild, force_idle=True)
 
-    async def _check_node(self, ctx: commands.Context) -> bool:
-        if not self._configured:
-            await ctx.send(
-                "Music is not configured yet. Add `LAVALINK_URI` and "
-                "`LAVALINK_PASSWORD` to `.env` and restart the bot.",
-                ephemeral=True,
-            )
-            return False
-        connected = [
-            node
-            for node in wavelink.Pool.nodes.values()
-            if node.status is wavelink.NodeStatus.CONNECTED
-        ]
-        if not connected:
-            await ctx.send(
-                "The Lavalink music server is currently offline or still connecting. "
-                "Check `LAVALINK_URI` / `LAVALINK_PASSWORD` in `.env`.",
-                ephemeral=True,
-            )
-            return False
-        return True
-
-    async def _ensure_player(
-        self, ctx: commands.Context
-    ) -> wavelink.Player | None:
-        guild = ctx.guild
-        if guild is None or not isinstance(ctx.author, discord.Member):
-            await ctx.send("This command can only be used in a server.")
-            return None
-
-        author_voice = ctx.author.voice
+    async def _ensure_player_for_member(
+        self, guild: discord.Guild, member: discord.Member
+    ) -> tuple[wavelink.Player | None, str | None]:
+        author_voice = member.voice
         if author_voice is None or author_voice.channel is None:
-            await ctx.send("Join a voice channel first.", ephemeral=True)
-            return None
+            return None, "Join a voice channel first."
 
         target_channel = author_voice.channel
         me = guild.me
         if me is not None:
             perms = target_channel.permissions_for(me)
             if not (perms.connect and perms.speak):
-                await ctx.send(
+                return (
+                    None,
                     "I need Connect and Speak permissions in your voice channel.",
-                    ephemeral=True,
                 )
-                return None
 
         existing = guild.voice_client
         if isinstance(existing, wavelink.Player) and existing.connected:
@@ -254,15 +841,14 @@ class Music(commands.Cog):
                     if existing.channel
                     else []
                 )
-                if humans and (existing.playing or existing.paused):
-                    await ctx.send(
+                if humans and existing.current is not None:
+                    return (
+                        None,
                         f"I'm already playing in {existing.channel.mention}. "
                         "Join there to control playback.",
-                        ephemeral=True,
                     )
-                    return None
                 await existing.move_to(target_channel)
-            return existing
+            return existing, None
 
         try:
             player = await target_channel.connect(
@@ -270,80 +856,48 @@ class Music(commands.Cog):
             )
             player.autoplay = wavelink.AutoPlayMode.partial
             await player.set_volume(_DEFAULT_VOLUME)
-            return cast(wavelink.Player, player)
+            return cast(wavelink.Player, player), None
         except Exception as exc:
-            await ctx.send(
-                f"Could not join voice channel: `{_truncate(str(exc), 160)}`",
-                ephemeral=True,
-            )
-            return None
+            return None, f"Could not join voice channel: `{_truncate(str(exc), 160)}`"
 
-    @commands.hybrid_command(
-        name="play",
-        description="Play a song or add it/a playlist to the queue",
-    )
-    @app_commands.guild_only()
-    @commands.guild_only()
-    @app_commands.describe(query="Song name or link (YouTube, SoundCloud, etc.)")
-    async def play(self, ctx: commands.Context, *, query: str):
-        guild = ctx.guild
-        if guild is None:
-            await ctx.send("This command can only be used in a server.")
-            return
-
-        if not await self._check_node(ctx):
-            return
-
+    async def _search_and_enqueue(
+        self,
+        *,
+        guild: discord.Guild,
+        player: wavelink.Player,
+        query: str,
+        requester_name: str,
+        home_channel_id: int | None,
+    ) -> tuple[str | None, discord.Embed | None]:
         cleaned = query.strip()
         if not cleaned:
-            await ctx.send("Provide a song name or link.", ephemeral=True)
-            return
+            return "Provide a song name or link.", None
 
-        if (
-            not isinstance(ctx.author, discord.Member)
-            or ctx.author.voice is None
-            or ctx.author.voice.channel is None
-        ):
-            await ctx.send("Join a voice channel first.", ephemeral=True)
-            return
-
-        await ctx.defer()
-
-        player = await self._ensure_player(ctx)
-        if player is None:
-            return
-
+        is_active = bool(player.connected) and player.current is not None
         remaining_slots = _MAX_QUEUE_SIZE - len(player.queue)
-        if remaining_slots <= 0 and (player.playing or player.paused):
-            await ctx.send(
-                f"The queue is full (max {_MAX_QUEUE_SIZE} tracks).",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
+        if remaining_slots <= 0 and is_active:
+            return f"The queue is full (max {_MAX_QUEUE_SIZE} tracks).", None
 
         try:
             search_source = None if _is_http_url(cleaned) else _resolve_search_source()
             results = await wavelink.Playable.search(cleaned, source=search_source)
         except Exception as exc:
-            await ctx.send(
-                f"Search failed for `{_truncate(cleaned, 60)}`: `{_truncate(str(exc), 160)}`",
-                allowed_mentions=discord.AllowedMentions.none(),
+            return (
+                f"Search failed for `{_truncate(cleaned, 60)}`: "
+                f"`{_truncate(str(exc), 160)}`",
+                None,
             )
-            return
 
         if not results:
-            await ctx.send(
-                f"No results found for `{_truncate(cleaned, 60)}`.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
+            return f"No results found for `{_truncate(cleaned, 60)}`.", None
 
-        self._home_channels[guild.id] = ctx.channel.id
+        if home_channel_id is not None:
+            self._home_channels[guild.id] = home_channel_id
 
         if isinstance(results, wavelink.Playlist):
             tracks = list(results.tracks)[: max(1, remaining_slots)]
             for track in tracks:
-                track.extras = {"requester": ctx.author.display_name}
+                track.extras = {"requester": requester_name}
             added = await player.queue.put_wait(tracks)
             embed = discord.Embed(
                 title="Playlist added to queue",
@@ -353,23 +907,16 @@ class Music(commands.Cog):
                 ),
                 color=discord.Colour.blurple(),
             )
-            if not player.playing and not player.paused:
-                await player.play(player.queue.get())
-            await ctx.send(
-                embed=embed, allowed_mentions=discord.AllowedMentions.none()
-            )
-            return
+            if not is_active:
+                await player.play(player.queue.get(), paused=False)
+            return None, embed
 
         track = results[0]
-        track.extras = {"requester": ctx.author.display_name}
+        track.extras = {"requester": requester_name}
 
-        if not player.playing and not player.paused:
-            await player.play(track)
-            await ctx.send(
-                f"Starting **{_truncate(track.title, 80)}**...",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
+        if not is_active:
+            await player.play(track, paused=False)
+            return f"Starting **{_truncate(track.title, 80)}**...", None
 
         await player.queue.put_wait(track)
         position = len(player.queue)
@@ -384,10 +931,81 @@ class Music(commands.Cog):
             value="Live" if track.is_stream else _format_ms(track.length),
             inline=True,
         )
-        embed.set_footer(text=f"Requested by {ctx.author.display_name}")
+        embed.set_footer(text=f"Requested by {requester_name}")
+        return None, embed
+
+    @commands.hybrid_command(
+        name="dashboard",
+        description="Open an interactive music player dashboard with buttons",
+    )
+    @app_commands.guild_only()
+    @commands.guild_only()
+    async def dashboard(self, ctx: commands.Context):
+        guild = ctx.guild
+        channel = ctx.channel
+        if guild is None or not isinstance(channel, _MessageableChannel):
+            await ctx.send("Use this command in a server text channel.")
+            return
+        await ctx.defer(ephemeral=True)
+        await self._send_or_update_dashboard(guild, channel, force_new=True)
         await ctx.send(
-            embed=embed, allowed_mentions=discord.AllowedMentions.none()
+            "Music dashboard opened below! (All commands still work anytime.)",
+            ephemeral=True,
         )
+
+    @commands.hybrid_command(
+        name="play",
+        description="Play a song or add it/a playlist to the queue",
+    )
+    @app_commands.guild_only()
+    @commands.guild_only()
+    @app_commands.describe(query="Song name or link (YouTube, SoundCloud, etc.)")
+    async def play(self, ctx: commands.Context, *, query: str):
+        guild = ctx.guild
+        if guild is None:
+            await ctx.send("This command can only be used in a server.")
+            return
+
+        if not self._is_node_ready():
+            await ctx.send(self._node_error_message(), ephemeral=True)
+            return
+
+        if not query.strip():
+            await ctx.send("Provide a song name or link.", ephemeral=True)
+            return
+
+        if (
+            not isinstance(ctx.author, discord.Member)
+            or ctx.author.voice is None
+            or ctx.author.voice.channel is None
+        ):
+            await ctx.send("Join a voice channel first.", ephemeral=True)
+            return
+
+        await ctx.defer()
+
+        player, err = await self._ensure_player_for_member(guild, ctx.author)
+        if player is None:
+            await ctx.send(err or "Could not join voice.", ephemeral=True)
+            return
+
+        message, embed = await self._search_and_enqueue(
+            guild=guild,
+            player=player,
+            query=query,
+            requester_name=ctx.author.display_name,
+            home_channel_id=ctx.channel.id,
+        )
+        if embed is not None:
+            await ctx.send(
+                embed=embed, allowed_mentions=discord.AllowedMentions.none()
+            )
+            await self._refresh_dashboard(guild)
+        else:
+            await ctx.send(
+                message or "Updated playback.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
 
     @commands.hybrid_command(
         name="pause", description="Pause the currently playing track"
@@ -395,11 +1013,19 @@ class Music(commands.Cog):
     @app_commands.guild_only()
     @commands.guild_only()
     async def pause(self, ctx: commands.Context):
-        vc = ctx.guild.voice_client if ctx.guild else None
-        if not isinstance(vc, wavelink.Player) or not vc.playing or vc.paused:
+        guild = ctx.guild
+        vc = guild.voice_client if guild else None
+        if (
+            guild is None
+            or not isinstance(vc, wavelink.Player)
+            or not vc.connected
+            or vc.current is None
+            or vc.paused
+        ):
             await ctx.send("Nothing is actively playing right now.", ephemeral=True)
             return
         await vc.pause(True)
+        await self._refresh_dashboard(guild)
         await ctx.send("Paused playback.")
 
     @commands.hybrid_command(
@@ -408,11 +1034,19 @@ class Music(commands.Cog):
     @app_commands.guild_only()
     @commands.guild_only()
     async def resume(self, ctx: commands.Context):
-        vc = ctx.guild.voice_client if ctx.guild else None
-        if not isinstance(vc, wavelink.Player) or not vc.paused:
+        guild = ctx.guild
+        vc = guild.voice_client if guild else None
+        if (
+            guild is None
+            or not isinstance(vc, wavelink.Player)
+            or not vc.connected
+            or vc.current is None
+            or not vc.paused
+        ):
             await ctx.send("Playback is not paused.", ephemeral=True)
             return
         await vc.pause(False)
+        await self._refresh_dashboard(guild)
         await ctx.send("Resumed playback.")
 
     @commands.hybrid_command(
@@ -422,12 +1056,19 @@ class Music(commands.Cog):
     @app_commands.guild_only()
     @commands.guild_only()
     async def skip(self, ctx: commands.Context):
-        vc = ctx.guild.voice_client if ctx.guild else None
-        if not isinstance(vc, wavelink.Player) or not (vc.playing or vc.paused):
+        guild = ctx.guild
+        vc = guild.voice_client if guild else None
+        if (
+            guild is None
+            or not isinstance(vc, wavelink.Player)
+            or not vc.connected
+            or vc.current is None
+        ):
             await ctx.send("Nothing is playing right now.", ephemeral=True)
             return
         skipped = await vc.skip(force=True)
         title = skipped.title if skipped is not None else "current track"
+        await self._refresh_dashboard(guild)
         await ctx.send(
             f"Skipped **{_truncate(title, 80)}**.",
             allowed_mentions=discord.AllowedMentions.none(),
@@ -445,9 +1086,8 @@ class Music(commands.Cog):
         if guild is None or not isinstance(vc, wavelink.Player):
             await ctx.send("I'm not in a voice channel.", ephemeral=True)
             return
-        vc.queue.clear()
-        self._home_channels.pop(guild.id, None)
-        await vc.disconnect()
+        await self._stop_and_disconnect(guild, vc)
+        await self._refresh_dashboard(guild, force_idle=True)
         await ctx.send("Stopped playback, cleared the queue, and left voice.")
 
     @commands.hybrid_command(
@@ -465,44 +1105,7 @@ class Music(commands.Cog):
         ):
             await ctx.send("The queue is empty.")
             return
-
-        embed = discord.Embed(
-            title=f"Music queue: {guild.name}",
-            color=discord.Colour.blurple(),
-        )
-        if vc.current is not None:
-            dur = "Live" if vc.current.is_stream else _format_ms(vc.current.length)
-            embed.add_field(
-                name="Now playing",
-                value=f"{_track_link(vc.current)} (`{dur}`)",
-                inline=False,
-            )
-
-        if not vc.queue.is_empty:
-            upcoming = list(vc.queue)
-            total = len(upcoming)
-            lines: list[str] = []
-            used = 0
-            for idx, track in enumerate(upcoming, start=1):
-                dur = "Live" if track.is_stream else _format_ms(track.length)
-                line = f"**{idx}.** {_track_link(track)} (`{dur}`)"
-                remaining = total - idx
-                suffix = f"\n...and {remaining} more track(s)" if remaining > 0 else ""
-                addition = (1 if lines else 0) + len(line)
-                if used + addition + len(suffix) > 1024:
-                    fallback = f"...and {total - idx + 1} more track(s)"
-                    if lines and used + 1 + len(fallback) <= 1024:
-                        lines.append(fallback)
-                    break
-                lines.append(line)
-                used += addition
-            embed.add_field(
-                name=f"Up next ({total})",
-                value="\n".join(lines),
-                inline=False,
-            )
-
-        embed.set_footer(text=f"Max queue size: {_MAX_QUEUE_SIZE}")
+        embed = self._build_queue_embed(guild, vc)
         await ctx.send(
             embed=embed, allowed_mentions=discord.AllowedMentions.none()
         )
@@ -517,8 +1120,8 @@ class Music(commands.Cog):
         vc = ctx.guild.voice_client if ctx.guild else None
         if (
             not isinstance(vc, wavelink.Player)
+            or not vc.connected
             or vc.current is None
-            or not (vc.playing or vc.paused)
         ):
             await ctx.send("Nothing is playing right now.")
             return

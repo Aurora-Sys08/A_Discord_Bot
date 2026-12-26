@@ -9,7 +9,10 @@ from datetime import datetime , timezone
 from pathlib import Path
 
 
-WARNS_FILE = Path(os.getenv("warns"))
+_DEFAULT_WARNS_FILE = (
+    Path(__file__).resolve().parent.parent.parent / "database" / "warns.json"
+)
+WARNS_FILE = Path(os.getenv("warns") or _DEFAULT_WARNS_FILE)
 
 class Moderation(commands.Cog):
 
@@ -19,12 +22,19 @@ class Moderation(commands.Cog):
     def _load_warns(self) -> dict:
         if not WARNS_FILE.exists():
             return {}
-        with WARNS_FILE.open("r", encoding="utf-8") as f:
-            return json.load(f)
+        try:
+            with WARNS_FILE.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (json.JSONDecodeError, OSError):
+            return {}
         
     def _save_warns(self, data: dict) -> None:
-        with WARNS_FILE.open("w", encoding="utf-8") as f:
+        WARNS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = WARNS_FILE.with_suffix(".json.tmp")
+        with tmp_path.open("w", encoding="utf-8") as f:
             json.dump(data, f, indent=4)
+        os.replace(tmp_path, WARNS_FILE)
         
     @commands.hybrid_command(name="kick", description="Potanium kicks off the user!")
     @commands.has_permissions(kick_members =True)
@@ -202,9 +212,12 @@ class Moderation(commands.Cog):
         )
         await interaction.send(embed=embed_warn)
 
+    @commands.guild_only()
     @commands.hybrid_command(name="warns", description="Check warnings received by a user!")
     @commands.has_permissions(moderate_members=True)
     async def warns(self, interaction: commands.Context, user: discord.User):
+        if interaction.guild is None:
+            return await interaction.send("This command can only be used in a server.", ephemeral=True)
         data = self._load_warns()
         guild_id = str(interaction.guild.id)
         user_id = str(user.id)

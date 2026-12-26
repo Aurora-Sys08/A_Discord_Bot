@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 DEFAULT_PREFIX = "--"
-PREFIXES_PATH = Path(__file__).with_name("prefixes.json")
+PREFIXES_PATH = Path(__file__).resolve().parent.parent / "database" / "prefixes.json"
 
 
 def _load_prefixes() -> dict[str, str]:
@@ -25,6 +25,7 @@ def _load_prefixes() -> dict[str, str]:
 
 
 def _save_prefixes(prefixes: dict[str, str]) -> None:
+    PREFIXES_PATH.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = PREFIXES_PATH.with_suffix(".json.tmp")
     tmp_path.write_text(json.dumps(prefixes, indent=2), encoding="utf-8")
     os.replace(tmp_path, PREFIXES_PATH)
