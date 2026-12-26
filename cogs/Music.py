@@ -1,5 +1,7 @@
 import asyncio
+from collections import deque
 import os
+import random
 from typing import cast
 from urllib.parse import urlsplit
 
@@ -14,6 +16,9 @@ _DEFAULT_VOLUME = 50
 _MIN_VOLUME = 0
 _MAX_VOLUME = 150
 _VOLUME_STEP = 10
+_RECOMMENDED_COUNT = 5
+_RECENT_HISTORY_LIMIT = 25
+_MAX_AUTO_ERRORS = 3
 
 _SEARCH_SOURCES: dict[str, wavelink.TrackSource] = {
     "ytmsearch": wavelink.TrackSource.YouTubeMusic,
@@ -121,6 +126,19 @@ def _is_same_track(a: wavelink.Playable | None, b: wavelink.Playable | None) -> 
     return bool(getattr(a, "uri", None) and a.uri == getattr(b, "uri", None))
 
 
+def _track_key(track: wavelink.Playable) -> str:
+    identifier = getattr(track, "identifier", None)
+    source = getattr(track, "source", None)
+    if identifier and source:
+        return f"{source}:{identifier}"
+    if identifier:
+        return str(identifier)
+    uri = getattr(track, "uri", None)
+    if uri:
+        return str(uri)
+    return f"{getattr(track, 'title', '')}:{getattr(track, 'author', '')}".lower()
+
+
 def _has_previous_track(player: wavelink.Player | None) -> bool:
     if not isinstance(player, wavelink.Player) or player.queue.history is None:
         return False
@@ -180,7 +198,7 @@ def _format_queue_lines(
 class AddSongModal(discord.ui.Modal, title="Add song to queue"):
     query = discord.ui.TextInput(
         label="Song name or URL",
-        placeholder="e.g. Blinding Lights or a YouTube / SoundCloud link",
+        placeholder="e.g. End of the World or a YouTube / SoundCloud link",
         min_length=1,
         max_length=250,
     )
@@ -260,10 +278,11 @@ class MusicDashboardView(discord.ui.View):
         self.stop_player.disabled = not connected
 
         self.show_queue.emoji = _app_emoji(self.cog.bot, "music_list", "📋")
+        has_recs = bool(self.cog._recommended.get(self.guild_id))
         self.show_queue.disabled = not (
             connected
             and player is not None
-            and (player.current is not None or not player.queue.is_empty)
+            and (player.current is not None or not player.queue.is_empty or has_recs)
         )
 
         self.loop_mode.disabled = not connected
@@ -278,8 +297,11 @@ class MusicDashboardView(discord.ui.View):
             self.loop_mode.label = "Loop: Off"
             self.loop_mode.style = discord.ButtonStyle.secondary
 
+        rec_count = len(self.cog._recommended.get(self.guild_id, ()))
         self.shuffle_queue.disabled = not (
-            connected and player is not None and len(player.queue) >= 2
+            connected
+            and player is not None
+            and (len(player.queue) >= 2 or rec_count >= 2)
         )
         self.volume_down.disabled = not connected or (
             player is not None and player.volume <= _MIN_VOLUME
@@ -384,7 +406,7 @@ class MusicDashboardView(discord.ui.View):
                 "Nothing is playing right now.", ephemeral=True
             )
             return
-        await player.skip(force=True)
+        await self.cog._skip_or_advance(interaction.guild, player)
         await self._update_interaction(interaction, player)
 
     @discord.ui.button(
@@ -407,8 +429,9 @@ class MusicDashboardView(discord.ui.View):
     ) -> None:
         guild = interaction.guild
         player = self._get_player(guild)
+        has_recs = bool(guild and self.cog._recommended.get(guild.id))
         if guild is None or player is None or (
-            player.current is None and player.queue.is_empty
+            player.current is None and player.queue.is_empty and not has_recs
         ):
             await interaction.response.send_message(
                 "The queue is empty.", ephemeral=True
@@ -444,12 +467,21 @@ class MusicDashboardView(discord.ui.View):
         player = await self._require_same_voice(interaction)
         if player is None:
             return
-        if len(player.queue) < 2:
+        guild = interaction.guild
+        recs = self.cog._recommended.get(guild.id) if guild is not None else None
+        if len(player.queue) >= 2:
+            player.queue.shuffle()
+        elif recs is not None and len(recs) >= 2:
+            items = list(recs)
+            random.shuffle(items)
+            recs.clear()
+            recs.extend(items)
+        else:
             await interaction.response.send_message(
-                "Need at least 2 queued tracks to shuffle.", ephemeral=True
+                "Need at least 2 queued or recommended tracks to shuffle.",
+                ephemeral=True,
             )
             return
-        player.queue.shuffle()
         await self._update_interaction(interaction, player)
 
     @discord.ui.button(
@@ -496,6 +528,11 @@ class Music(commands.Cog):
         self._home_channels: dict[int, int] = {}
         self._dashboards: dict[int, tuple[int, int]] = {}
         self._dashboard_views: dict[int, MusicDashboardView] = {}
+        self._recommended: dict[int, deque[wavelink.Playable]] = {}
+        self._rec_seed_title: dict[int, str] = {}
+        self._rec_tasks: dict[int, asyncio.Task[None]] = {}
+        self._recent_keys: dict[int, deque[str]] = {}
+        self._auto_errors: dict[int, int] = {}
 
     async def cog_load(self) -> None:
         if not self._configured:
@@ -509,6 +546,9 @@ class Music(commands.Cog):
     async def cog_unload(self) -> None:
         if self._connect_task is not None and not self._connect_task.done():
             self._connect_task.cancel()
+        for task in list(self._rec_tasks.values()):
+            if not task.done():
+                task.cancel()
         for guild_id in list(self._dashboards):
             guild = self.bot.get_guild(guild_id)
             if guild is not None:
@@ -525,6 +565,11 @@ class Music(commands.Cog):
         self._home_channels.clear()
         self._dashboards.clear()
         self._dashboard_views.clear()
+        self._recommended.clear()
+        self._rec_seed_title.clear()
+        self._rec_tasks.clear()
+        self._recent_keys.clear()
+        self._auto_errors.clear()
 
     async def _connect_node(self) -> None:
         uri = os.getenv("LAVALINK_URI", "").strip()
@@ -561,12 +606,154 @@ class Music(commands.Cog):
             "Check `LAVALINK_URI` / `LAVALINK_PASSWORD` in `.env`."
         )
 
+    def _clear_guild_recs(self, guild_id: int) -> None:
+        task = self._rec_tasks.pop(guild_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+        self._recommended.pop(guild_id, None)
+        self._rec_seed_title.pop(guild_id, None)
+        self._recent_keys.pop(guild_id, None)
+        self._auto_errors.pop(guild_id, None)
+
+    def _record_recent(self, guild_id: int, track: wavelink.Playable) -> None:
+        recent = self._recent_keys.setdefault(
+            guild_id, deque(maxlen=_RECENT_HISTORY_LIMIT)
+        )
+        key = _track_key(track)
+        if key not in recent:
+            recent.append(key)
+
+    async def _fetch_similar_tracks(
+        self,
+        seed: wavelink.Playable,
+        exclude_keys: set[str],
+        *,
+        limit: int = _RECOMMENDED_COUNT,
+    ) -> list[wavelink.Playable]:
+        candidates: list[wavelink.Playable] = []
+
+        async def _try_fetch(query: str) -> list[wavelink.Playable]:
+            try:
+                res = await wavelink.Pool.fetch_tracks(query)
+            except Exception:
+                return []
+            if not res:
+                return []
+            if isinstance(res, wavelink.Playlist):
+                return list(res.tracks)
+            return list(res)
+
+        if seed.source == "youtube" and seed.identifier:
+            candidates = await _try_fetch(
+                f"https://www.youtube.com/watch?v={seed.identifier}&list=RD{seed.identifier}"
+            )
+        elif seed.source == "spotify" and seed.identifier:
+            candidates = await _try_fetch(
+                f"sprec:seed_tracks={seed.identifier}&limit=12"
+            )
+
+        if not candidates:
+            fallback_query = (
+                f"{seed.author} mix"
+                if seed.author and seed.author.lower() not in {"various artists", "unknown"}
+                else (seed.title or "")
+            ).strip()
+            if fallback_query:
+                try:
+                    search_res = await wavelink.Playable.search(
+                        fallback_query, source=_resolve_search_source()
+                    )
+                    if isinstance(search_res, wavelink.Playlist):
+                        candidates = list(search_res.tracks)
+                    elif search_res:
+                        candidates = list(search_res)
+                except Exception:
+                    candidates = []
+
+        # Keep top radio picks fresh without repeating recently played or queued tracks.
+        pool = candidates[:15]
+        random.shuffle(pool)
+        chosen: list[wavelink.Playable] = []
+        seen = set(exclude_keys)
+        seed_label = _truncate(seed.title or "current track", 26)
+
+        for track in pool:
+            if track.is_stream or _is_same_track(track, seed):
+                continue
+            key = _track_key(track)
+            if key in seen:
+                continue
+            seen.add(key)
+            track.extras = {
+                "requester": f"Auto · like {seed_label}",
+                "recommended": True,
+            }
+            chosen.append(track)
+            if len(chosen) >= limit:
+                break
+        return chosen
+
+    def _schedule_recommendations(
+        self, guild: discord.Guild, seed: wavelink.Playable
+    ) -> None:
+        old = self._rec_tasks.pop(guild.id, None)
+        if old is not None and not old.done():
+            old.cancel()
+        if not self._is_node_ready():
+            return
+
+        async def _populate() -> None:
+            vc = guild.voice_client
+            if not isinstance(vc, wavelink.Player):
+                return
+            exclude = set(self._recent_keys.get(guild.id, ()))
+            exclude.add(_track_key(seed))
+            for queued in vc.queue:
+                exclude.add(_track_key(queued))
+            recs = await self._fetch_similar_tracks(
+                seed, exclude, limit=_RECOMMENDED_COUNT
+            )
+            # Only commit if this seed is still the song currently playing.
+            current_vc = guild.voice_client
+            if (
+                not isinstance(current_vc, wavelink.Player)
+                or not current_vc.connected
+                or not _is_same_track(current_vc.current, seed)
+            ):
+                return
+            if recs:
+                self._recommended[guild.id] = deque(recs)
+                self._rec_seed_title[guild.id] = seed.title or "current song"
+            else:
+                self._recommended.pop(guild.id, None)
+                self._rec_seed_title.pop(guild.id, None)
+            await self._refresh_dashboard(guild)
+
+        self._rec_tasks[guild.id] = asyncio.create_task(_populate())
+
+    async def _skip_or_advance(
+        self, guild: discord.Guild | None, player: wavelink.Player
+    ) -> wavelink.Playable | None:
+        old = player.current
+        if (
+            guild is not None
+            and player.queue.is_empty
+            and player.queue.mode is wavelink.QueueMode.normal
+        ):
+            recs = self._recommended.get(guild.id)
+            if recs:
+                next_rec = recs.popleft()
+                await player.play(next_rec, paused=False)
+                return old
+        return await player.skip(force=True)
+
     async def _stop_and_disconnect(
         self, guild: discord.Guild | None, player: wavelink.Player
     ) -> None:
         player.queue.clear()
         if guild is not None:
             self._home_channels.pop(guild.id, None)
+            self._clear_guild_recs(guild.id)
         if player.connected:
             try:
                 await player.skip(force=True)
@@ -627,7 +814,15 @@ class Music(commands.Cog):
             upcoming = list(player.queue)
             embed.add_field(
                 name=f"Up next ({len(upcoming)})",
-                value=_format_queue_lines(upcoming, max_items=5),
+                value=_format_queue_lines(upcoming, max_items=4),
+                inline=False,
+            )
+        recs = list(self._recommended.get(guild.id, ()))
+        if recs:
+            seed_title = _truncate(self._rec_seed_title.get(guild.id, track.title or "current"), 32)
+            embed.add_field(
+                name=f"Recommended · like {seed_title} ({len(recs)})",
+                value=_format_queue_lines(recs, max_items=3),
                 inline=False,
             )
         if track.artwork and _is_http_url(track.artwork):
@@ -661,10 +856,24 @@ class Music(commands.Cog):
                 value=_format_queue_lines(upcoming),
                 inline=False,
             )
+        recs = list(self._recommended.get(guild.id, ()))
+        if recs:
+            seed_title = _truncate(
+                self._rec_seed_title.get(
+                    guild.id,
+                    player.current.title if player.current else "current song",
+                ),
+                32,
+            )
+            embed.add_field(
+                name=f"Recommended · like {seed_title} ({len(recs)})",
+                value=_format_queue_lines(recs),
+                inline=False,
+            )
         embed.set_footer(
             text=(
                 f"Loop: {_LOOP_LABELS.get(player.queue.mode, 'Off')} · "
-                f"Max queue size: {_MAX_QUEUE_SIZE}"
+                "Your songs always play before recommended"
             )
         )
         return embed
@@ -766,6 +975,10 @@ class Music(commands.Cog):
         if player is None or player.guild is None:
             return
         guild = player.guild
+        track = payload.track
+        self._auto_errors[guild.id] = 0
+        self._record_recent(guild.id, track)
+        self._schedule_recommendations(guild, track)
         channel_id = self._home_channels.get(guild.id)
         if channel_id is None:
             return
@@ -781,8 +994,31 @@ class Music(commands.Cog):
         player = payload.player
         if player is None or player.guild is None:
             return
+        guild = player.guild
+        reason = getattr(payload, "reason", None)
+        if reason in {"replaced", "stopped", "cleanup"}:
+            return
+        if reason == "loadFailed":
+            errors = self._auto_errors.get(guild.id, 0) + 1
+            self._auto_errors[guild.id] = errors
+            if errors >= _MAX_AUTO_ERRORS:
+                await self._refresh_dashboard(guild)
+                return
+        if (
+            player.connected
+            and player.queue.is_empty
+            and player.queue.mode is wavelink.QueueMode.normal
+        ):
+            recs = self._recommended.get(guild.id)
+            if recs:
+                next_rec = recs.popleft()
+                try:
+                    await player.play(next_rec, paused=False)
+                    return
+                except Exception:
+                    pass
         if player.queue.is_empty and player.current is None:
-            await self._refresh_dashboard(player.guild)
+            await self._refresh_dashboard(guild)
 
     @commands.Cog.listener()
     async def on_wavelink_inactive_player(self, player: wavelink.Player) -> None:
@@ -804,6 +1040,7 @@ class Music(commands.Cog):
             return
         if member.id == me.id and before.channel is not None and after.channel is None:
             self._home_channels.pop(guild.id, None)
+            self._clear_guild_recs(guild.id)
             await self._refresh_dashboard(guild, force_idle=True)
             return
 
@@ -1066,7 +1303,7 @@ class Music(commands.Cog):
         ):
             await ctx.send("Nothing is playing right now.", ephemeral=True)
             return
-        skipped = await vc.skip(force=True)
+        skipped = await self._skip_or_advance(guild, vc)
         title = skipped.title if skipped is not None else "current track"
         await self._refresh_dashboard(guild)
         await ctx.send(
@@ -1098,10 +1335,11 @@ class Music(commands.Cog):
     async def queue(self, ctx: commands.Context):
         guild = ctx.guild
         vc = guild.voice_client if guild else None
+        has_recs = bool(guild and self._recommended.get(guild.id))
         if (
             guild is None
             or not isinstance(vc, wavelink.Player)
-            or (vc.current is None and vc.queue.is_empty)
+            or (vc.current is None and vc.queue.is_empty and not has_recs)
         ):
             await ctx.send("The queue is empty.")
             return
