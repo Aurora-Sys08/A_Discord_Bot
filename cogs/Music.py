@@ -2,6 +2,7 @@ import asyncio
 from collections import deque
 import os
 import random
+import time
 from typing import cast
 from urllib.parse import urlsplit
 
@@ -19,6 +20,7 @@ _VOLUME_STEP = 10
 _RECOMMENDED_COUNT = 5
 _RECENT_HISTORY_LIMIT = 25
 _MAX_AUTO_ERRORS = 3
+_LIVE_UPDATE_INTERVAL = 8
 
 _SEARCH_SOURCES: dict[str, wavelink.TrackSource] = {
     "ytmsearch": wavelink.TrackSource.YouTubeMusic,
@@ -533,6 +535,8 @@ class Music(commands.Cog):
         self._rec_tasks: dict[int, asyncio.Task[None]] = {}
         self._recent_keys: dict[int, deque[str]] = {}
         self._auto_errors: dict[int, int] = {}
+        self._live_tasks: dict[int, asyncio.Task[None]] = {}
+        self._repost_on_start: set[int] = set()
 
     async def cog_load(self) -> None:
         if not self._configured:
@@ -547,6 +551,9 @@ class Music(commands.Cog):
         if self._connect_task is not None and not self._connect_task.done():
             self._connect_task.cancel()
         for task in list(self._rec_tasks.values()):
+            if not task.done():
+                task.cancel()
+        for task in list(self._live_tasks.values()):
             if not task.done():
                 task.cancel()
         for guild_id in list(self._dashboards):
@@ -570,6 +577,8 @@ class Music(commands.Cog):
         self._rec_tasks.clear()
         self._recent_keys.clear()
         self._auto_errors.clear()
+        self._live_tasks.clear()
+        self._repost_on_start.clear()
 
     async def _connect_node(self) -> None:
         uri = os.getenv("LAVALINK_URI", "").strip()
@@ -606,7 +615,39 @@ class Music(commands.Cog):
             "Check `LAVALINK_URI` / `LAVALINK_PASSWORD` in `.env`."
         )
 
+    def _stop_live_updater(self, guild_id: int) -> None:
+        task = self._live_tasks.pop(guild_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _ensure_live_updater(self, guild: discord.Guild) -> None:
+        existing = self._live_tasks.get(guild.id)
+        if existing is not None and not existing.done():
+            return
+
+        async def _tick() -> None:
+            try:
+                while guild.id in self._dashboards:
+                    await asyncio.sleep(_LIVE_UPDATE_INTERVAL)
+                    if guild.id not in self._dashboards:
+                        break
+                    vc = guild.voice_client
+                    if not isinstance(vc, wavelink.Player) or not vc.connected:
+                        break
+                    if vc.current is None or vc.paused:
+                        continue
+                    await self._refresh_dashboard(guild)
+            except asyncio.CancelledError:
+                return
+            finally:
+                if self._live_tasks.get(guild.id) is asyncio.current_task():
+                    self._live_tasks.pop(guild.id, None)
+
+        self._live_tasks[guild.id] = asyncio.create_task(_tick())
+
     def _clear_guild_recs(self, guild_id: int) -> None:
+        self._stop_live_updater(guild_id)
+        self._repost_on_start.discard(guild_id)
         task = self._rec_tasks.pop(guild_id, None)
         if task is not None and not task.done():
             task.cancel()
@@ -790,11 +831,14 @@ class Music(commands.Cog):
         track = player.current
         state = "Paused" if player.paused else "Playing"
         color = discord.Colour.orange() if player.paused else discord.Colour.green()
-        progress = (
-            "🔴 LIVE"
-            if track.is_stream
-            else _progress_bar(player.position, track.length)
-        )
+        if track.is_stream:
+            progress = "🔴 LIVE"
+        else:
+            progress = _progress_bar(player.position, track.length)
+            if not player.paused and track.length > 0:
+                remaining_s = max(0, (track.length - player.position) / 1000)
+                end_ts = int(time.time() + remaining_s)
+                progress = f"{progress} · ends <t:{end_ts}:R>"
         embed = discord.Embed(
             title=f"Music Player · {state}",
             description=f"{_track_link(track)}\n{progress}",
@@ -878,9 +922,12 @@ class Music(commands.Cog):
         )
         return embed
 
-    async def _retire_dashboard(self, guild_id: int, guild: discord.Guild) -> None:
-        ref = self._dashboards.pop(guild_id, None)
-        old_view = self._dashboard_views.pop(guild_id, None)
+    async def _delete_dashboard_message(
+        self,
+        guild: discord.Guild,
+        ref: tuple[int, int] | None,
+        old_view: MusicDashboardView | None,
+    ) -> None:
         if old_view is not None:
             old_view.disable_all()
             old_view.stop()
@@ -892,10 +939,21 @@ class Music(commands.Cog):
             return
         try:
             msg = await channel.fetch_message(message_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return
+        try:
+            await msg.delete()
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             if old_view is not None:
-                await msg.edit(view=old_view)
-        except discord.HTTPException:
-            pass
+                try:
+                    await msg.edit(view=old_view)
+                except discord.HTTPException:
+                    pass
+
+    async def _retire_dashboard(self, guild_id: int, guild: discord.Guild) -> None:
+        ref = self._dashboards.pop(guild_id, None)
+        old_view = self._dashboard_views.pop(guild_id, None)
+        await self._delete_dashboard_message(guild, ref, old_view)
 
     async def _refresh_dashboard(
         self,
@@ -941,10 +999,12 @@ class Music(commands.Cog):
         if not force_new and guild.id in self._dashboards:
             await self._refresh_dashboard(guild)
             if guild.id in self._dashboards:
+                if player is not None and player.current is not None:
+                    self._ensure_live_updater(guild)
                 return
 
-        if force_new and guild.id in self._dashboards:
-            await self._retire_dashboard(guild.id, guild)
+        old_ref = self._dashboards.get(guild.id) if force_new else None
+        old_view = self._dashboard_views.get(guild.id) if force_new else None
 
         view = MusicDashboardView(self, guild.id)
         view.sync_state(player)
@@ -955,11 +1015,20 @@ class Music(commands.Cog):
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-            self._dashboards[guild.id] = (channel.id, msg.id)
-            self._dashboard_views[guild.id] = view
-            self._home_channels[guild.id] = channel.id
         except discord.HTTPException:
             view.stop()
+            return
+
+        # Swap reference first so the live updater never edits a deleted message.
+        self._dashboards[guild.id] = (channel.id, msg.id)
+        self._dashboard_views[guild.id] = view
+        self._home_channels[guild.id] = channel.id
+
+        if old_ref is not None:
+            await self._delete_dashboard_message(guild, old_ref, old_view)
+
+        if player is not None and player.current is not None:
+            self._ensure_live_updater(guild)
 
     @commands.Cog.listener()
     async def on_wavelink_node_ready(
@@ -985,7 +1054,9 @@ class Music(commands.Cog):
         channel = guild.get_channel(channel_id)
         if not isinstance(channel, _MessageableChannel):
             return
-        await self._send_or_update_dashboard(guild, channel, force_new=False)
+        repost = guild.id in self._repost_on_start
+        self._repost_on_start.discard(guild.id)
+        await self._send_or_update_dashboard(guild, channel, force_new=repost)
 
     @commands.Cog.listener()
     async def on_wavelink_track_end(
@@ -1145,6 +1216,7 @@ class Music(commands.Cog):
                 color=discord.Colour.blurple(),
             )
             if not is_active:
+                self._repost_on_start.add(guild.id)
                 await player.play(player.queue.get(), paused=False)
             return None, embed
 
@@ -1152,6 +1224,7 @@ class Music(commands.Cog):
         track.extras = {"requester": requester_name}
 
         if not is_active:
+            self._repost_on_start.add(guild.id)
             await player.play(track, paused=False)
             return f"Starting **{_truncate(track.title, 80)}**...", None
 
@@ -1186,7 +1259,7 @@ class Music(commands.Cog):
         await ctx.defer(ephemeral=True)
         await self._send_or_update_dashboard(guild, channel, force_new=True)
         await ctx.send(
-            "Music dashboard opened below! (All commands still work anytime.)",
+            "Music dashboard opened above! (All commands still work anytime.)",
             ephemeral=True,
         )
 
@@ -1237,7 +1310,10 @@ class Music(commands.Cog):
             await ctx.send(
                 embed=embed, allowed_mentions=discord.AllowedMentions.none()
             )
-            await self._refresh_dashboard(guild)
+            if isinstance(ctx.channel, _MessageableChannel):
+                await self._send_or_update_dashboard(
+                    guild, ctx.channel, force_new=True
+                )
         else:
             await ctx.send(
                 message or "Updated playback.",
