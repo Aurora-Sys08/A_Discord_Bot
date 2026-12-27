@@ -1288,7 +1288,7 @@ class Music(commands.Cog):
 
     async def _search_with_fallback(
         self, query: str, preferred_node: wavelink.Node | None = None
-    ) -> tuple[wavelink.Search | None, str | None]:
+    ) -> tuple[list[wavelink.Playable] | wavelink.Playlist | None, str | None]:
         nodes = self._connected_nodes()
         if preferred_node is not None and preferred_node.status is wavelink.NodeStatus.CONNECTED:
             nodes = [preferred_node, *[n for n in nodes if n is not preferred_node]]
