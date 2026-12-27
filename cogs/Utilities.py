@@ -1009,8 +1009,9 @@ class Utilities(commands.Cog):
         try:
             self.bot.set_guild_prefix(guild.id, normalized)
         except OSError as exc:
+            print(f"[Utilities] Failed to save prefix for guild {guild.id}: {exc}")
             await ctx.send(
-                f"Failed to save the new prefix: `{exc}`",
+                "Couldn't save the new prefix right now. Please try again later.",
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )

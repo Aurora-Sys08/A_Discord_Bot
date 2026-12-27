@@ -21,13 +21,18 @@ _RECOMMENDED_COUNT = 5
 _RECENT_HISTORY_LIMIT = 25
 _MAX_AUTO_ERRORS = 3
 
-_SEARCH_SOURCES: dict[str, wavelink.TrackSource] = {
+_SEARCH_SOURCES: dict[str, wavelink.TrackSource | str] = {
+    "jssearch": "jssearch",
+    "js": "jssearch",
+    "jiosaavn": "jssearch",
+    "scsearch": wavelink.TrackSource.SoundCloud,
+    "sc": wavelink.TrackSource.SoundCloud,
     "ytmsearch": wavelink.TrackSource.YouTubeMusic,
     "ytm": wavelink.TrackSource.YouTubeMusic,
     "ytsearch": wavelink.TrackSource.YouTube,
     "yt": wavelink.TrackSource.YouTube,
-    "scsearch": wavelink.TrackSource.SoundCloud,
-    "sc": wavelink.TrackSource.SoundCloud,
+    "dzsearch": "dzsearch",
+    "dz": "dzsearch",
 }
 
 _LOOP_LABELS: dict[wavelink.QueueMode, str] = {
@@ -101,9 +106,41 @@ def _track_link(track: wavelink.Playable) -> str:
     return title
 
 
-def _resolve_search_source() -> wavelink.TrackSource:
-    raw = os.getenv("LAVALINK_SEARCH", "ytmsearch").strip().lower()
-    return _SEARCH_SOURCES.get(raw, wavelink.TrackSource.YouTubeMusic)
+def _resolve_search_source() -> wavelink.TrackSource | str:
+    raw = os.getenv("LAVALINK_SEARCH", "jssearch").strip().lower()
+    return _SEARCH_SOURCES.get(raw, "jssearch")
+
+
+def _search_source_order() -> list[wavelink.TrackSource | str]:
+    preferred = _resolve_search_source()
+    order: list[wavelink.TrackSource | str] = [preferred]
+    for source in (
+        "jssearch",
+        wavelink.TrackSource.SoundCloud,
+        wavelink.TrackSource.YouTubeMusic,
+        wavelink.TrackSource.YouTube,
+    ):
+        if source not in order:
+            order.append(source)
+    return order
+
+
+def _load_node_configs() -> list[tuple[str, str, str]]:
+    configs: list[tuple[str, str, str]] = []
+    seen_uris: set[str] = set()
+
+    def _add(label: str, uri_key: str, pw_key: str) -> None:
+        uri = os.getenv(uri_key, "").strip().rstrip("/")
+        password = os.getenv(pw_key, "").strip()
+        if not uri or not password or uri in seen_uris:
+            return
+        seen_uris.add(uri)
+        configs.append((label, uri, password))
+
+    _add("node_1", "LAVALINK_URI", "LAVALINK_PASSWORD")
+    for idx in range(2, 11):
+        _add(f"node_{idx}", f"LAVALINK_URI_{idx}", f"LAVALINK_PASSWORD_{idx}")
+    return configs
 
 
 def _app_emoji(
@@ -522,10 +559,8 @@ class Music(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self._connect_task: asyncio.Task[None] | None = None
-        self._configured = bool(
-            os.getenv("LAVALINK_URI", "").strip()
-            and os.getenv("LAVALINK_PASSWORD", "").strip()
-        )
+        self._node_configs: list[tuple[str, str, str]] = _load_node_configs()
+        self._configured = bool(self._node_configs)
         self._home_channels: dict[int, int] = {}
         self._dashboards: dict[int, tuple[int, int]] = {}
         self._dashboard_views: dict[int, MusicDashboardView] = {}
@@ -535,6 +570,7 @@ class Music(commands.Cog):
         self._recent_keys: dict[int, deque[str]] = {}
         self._auto_errors: dict[int, int] = {}
         self._repost_on_start: set[int] = set()
+        self._retried_keys: dict[int, set[str]] = {}
 
     async def cog_load(self) -> None:
         if not self._configured:
@@ -573,41 +609,47 @@ class Music(commands.Cog):
         self._recent_keys.clear()
         self._auto_errors.clear()
         self._repost_on_start.clear()
+        self._retried_keys.clear()
 
     async def _connect_node(self) -> None:
-        uri = os.getenv("LAVALINK_URI", "").strip()
-        password = os.getenv("LAVALINK_PASSWORD", "").strip()
-        node = wavelink.Node(
-            uri=uri,
-            password=password,
-            inactive_player_timeout=_IDLE_TIMEOUT_SECONDS,
-            retries=5,
+        async def _connect_one(label: str, uri: str, password: str) -> None:
+            node = wavelink.Node(
+                identifier=label,
+                uri=uri,
+                password=password,
+                inactive_player_timeout=_IDLE_TIMEOUT_SECONDS,
+                retries=3,
+            )
+            try:
+                await wavelink.Pool.connect(nodes=[node], client=self.bot)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(f"[Music] Failed to connect to Lavalink {label} ({uri}): {exc}")
+
+        await asyncio.gather(
+            *(_connect_one(label, uri, password) for label, uri, password in self._node_configs),
+            return_exceptions=True,
         )
-        try:
-            await wavelink.Pool.connect(nodes=[node], client=self.bot)
-        except asyncio.CancelledError:
-            return
-        except Exception as exc:
-            print(f"[Music] Failed to connect to Lavalink node ({uri}): {exc}")
+
+    def _connected_nodes(self) -> list[wavelink.Node]:
+        ordered: list[wavelink.Node] = []
+        for label, _, _ in self._node_configs:
+            node = wavelink.Pool.nodes.get(label)
+            if node is not None and node.status is wavelink.NodeStatus.CONNECTED:
+                ordered.append(node)
+        for node in wavelink.Pool.nodes.values():
+            if node.status is wavelink.NodeStatus.CONNECTED and node not in ordered:
+                ordered.append(node)
+        return ordered
 
     def _is_node_ready(self) -> bool:
-        if not self._configured:
-            return False
-        return any(
-            node.status is wavelink.NodeStatus.CONNECTED
-            for node in wavelink.Pool.nodes.values()
-        )
+        return self._configured and bool(self._connected_nodes())
 
     def _node_error_message(self) -> str:
         if not self._configured:
-            return (
-                "Music is not configured yet. Add `LAVALINK_URI` and "
-                "`LAVALINK_PASSWORD` to `.env` and restart the bot."
-            )
-        return (
-            "The Lavalink music server is currently offline or still connecting. "
-            "Check `LAVALINK_URI` / `LAVALINK_PASSWORD` in `.env`."
-        )
+            return "Music playback is currently unavailable. Please try again later."
+        return "Music servers are temporarily unavailable or still starting up. Please try again in a moment."
 
     def _clear_guild_recs(self, guild_id: int) -> None:
         self._repost_on_start.discard(guild_id)
@@ -618,6 +660,7 @@ class Music(commands.Cog):
         self._rec_seed_title.pop(guild_id, None)
         self._recent_keys.pop(guild_id, None)
         self._auto_errors.pop(guild_id, None)
+        self._retried_keys.pop(guild_id, None)
 
     def _record_recent(self, guild_id: int, track: wavelink.Playable) -> None:
         recent = self._recent_keys.setdefault(
@@ -663,16 +706,11 @@ class Music(commands.Cog):
                 else (seed.title or "")
             ).strip()
             if fallback_query:
-                try:
-                    search_res = await wavelink.Playable.search(
-                        fallback_query, source=_resolve_search_source()
-                    )
-                    if isinstance(search_res, wavelink.Playlist):
-                        candidates = list(search_res.tracks)
-                    elif search_res:
-                        candidates = list(search_res)
-                except Exception:
-                    candidates = []
+                search_res, _ = await self._search_with_fallback(fallback_query)
+                if isinstance(search_res, wavelink.Playlist):
+                    candidates = list(search_res.tracks)
+                elif search_res:
+                    candidates = list(search_res)
 
         # Keep top radio picks fresh without repeating recently played or queued tracks.
         pool = candidates[:15]
@@ -987,11 +1025,63 @@ class Music(commands.Cog):
         if old_ref is not None:
             await self._delete_dashboard_message(guild, old_ref, old_view)
 
+    async def _notify_home(self, guild: discord.Guild, message: str) -> None:
+        channel_id = self._home_channels.get(guild.id)
+        if channel_id is None:
+            return
+        channel = guild.get_channel(channel_id)
+        if not isinstance(channel, _MessageableChannel):
+            return
+        try:
+            await channel.send(
+                message, allowed_mentions=discord.AllowedMentions.none()
+            )
+        except discord.HTTPException:
+            pass
+
     @commands.Cog.listener()
     async def on_wavelink_node_ready(
         self, payload: wavelink.NodeReadyEventPayload
     ) -> None:
-        print(f"[Music] Lavalink node connected: {payload.node.identifier}")
+        print(
+            f"[Music] Lavalink node connected: {payload.node.identifier} "
+            f"({payload.node.uri})"
+        )
+
+    @commands.Cog.listener()
+    async def on_wavelink_track_exception(
+        self, payload: wavelink.TrackExceptionEventPayload
+    ) -> None:
+        player = payload.player
+        node_id = player.node.identifier if player is not None else "?"
+        title = payload.track.title if payload.track is not None else "unknown"
+        exc = payload.exception
+        message = (
+            exc.get("message") if isinstance(exc, dict) else getattr(exc, "message", exc)
+        )
+        print(
+            f"[Music] Track exception on {node_id} for '{title}': {message}"
+        )
+
+    @commands.Cog.listener()
+    async def on_wavelink_websocket_closed(
+        self, payload: wavelink.WebsocketClosedEventPayload
+    ) -> None:
+        player = payload.player
+        node_id = player.node.identifier if player is not None else "?"
+        print(
+            f"[Music] Voice websocket closed on {node_id}: "
+            f"code={payload.code} reason={payload.reason!r} by_remote={payload.by_remote}"
+        )
+        if (
+            player is not None
+            and player.guild is not None
+            and str(payload.code) in {"4017", "DiscordVoiceCloseType.E2EE_REQUIRED"}
+        ):
+            await self._notify_home(
+                player.guild,
+                "Couldn't maintain the voice connection right now. Please try again in a moment.",
+            )
 
     @commands.Cog.listener()
     async def on_wavelink_track_start(
@@ -1027,9 +1117,58 @@ class Music(commands.Cog):
         if reason in {"replaced", "stopped", "cleanup"}:
             return
         if reason == "loadFailed":
+            failed_track = getattr(payload, "track", None)
+            node_id = player.node.identifier
+            print(
+                f"[Music] loadFailed on {node_id} for "
+                f"'{failed_track.title if failed_track else 'unknown'}'"
+            )
+            if failed_track is not None and player.connected:
+                failed_key = _track_key(failed_track)
+                failed_source = str(getattr(failed_track, "source", "") or "").lower()
+                retried = self._retried_keys.setdefault(guild.id, set())
+                if failed_key not in retried:
+                    retried.add(failed_key)
+                    query = f"{failed_track.title} {failed_track.author or ''}".strip()
+                    fallback_sources: list[wavelink.TrackSource | str] = []
+                    if failed_source != "jiosaavn":
+                        fallback_sources.append("jssearch")
+                    if failed_source != "soundcloud":
+                        fallback_sources.append(wavelink.TrackSource.SoundCloud)
+                    for alt_source in fallback_sources:
+                        try:
+                            alt_results = await wavelink.Playable.search(
+                                query,
+                                source=alt_source,
+                                node=player.node,
+                            )
+                        except Exception:
+                            alt_results = None
+                        if alt_results:
+                            alt = alt_results[0]
+                            alt.extras = {"requester": _get_requester(failed_track)}
+                            alt_key = _track_key(alt)
+                            if alt_key in retried:
+                                continue
+                            retried.add(alt_key)
+                            print(
+                                f"[Music] Retrying '{failed_track.title}' via {alt_source} "
+                                f"as '{alt.title}'"
+                            )
+                            try:
+                                await player.play(alt, replace=True, paused=False)
+                                return
+                            except Exception:
+                                pass
+
             errors = self._auto_errors.get(guild.id, 0) + 1
             self._auto_errors[guild.id] = errors
             if errors >= _MAX_AUTO_ERRORS:
+                await self._notify_home(
+                    guild,
+                    "Several tracks couldn't be streamed right now. "
+                    "Please try a different song or try again shortly.",
+                )
                 await self._refresh_dashboard(guild)
                 return
         if (
@@ -1100,30 +1239,79 @@ class Music(commands.Cog):
 
         existing = guild.voice_client
         if isinstance(existing, wavelink.Player) and existing.connected:
-            if existing.channel != target_channel:
-                humans = (
-                    [m for m in existing.channel.members if not m.bot]
-                    if existing.channel
-                    else []
-                )
-                if humans and existing.current is not None:
-                    return (
-                        None,
-                        f"I'm already playing in {existing.channel.mention}. "
-                        "Join there to control playback.",
+            if existing.node.status is not wavelink.NodeStatus.CONNECTED:
+                try:
+                    await existing.disconnect()
+                except discord.DiscordException:
+                    pass
+            else:
+                if existing.channel != target_channel:
+                    humans = (
+                        [m for m in existing.channel.members if not m.bot]
+                        if existing.channel
+                        else []
                     )
-                await existing.move_to(target_channel)
-            return existing, None
+                    if humans and existing.current is not None:
+                        return (
+                            None,
+                            f"I'm already playing in {existing.channel.mention}. "
+                            "Join there to control playback.",
+                        )
+                    await existing.move_to(target_channel)
+                return existing, None
 
         try:
-            player = await target_channel.connect(
-                cls=wavelink.Player, self_deaf=True
-            )
+            connected = self._connected_nodes()
+            preferred_node = connected[0] if connected else None
+            if preferred_node is not None:
+                def _player_factory(
+                    client: discord.Client, channel: discord.abc.Connectable
+                ) -> wavelink.Player:
+                    return wavelink.Player(client, channel, nodes=[preferred_node])
+
+                player = await target_channel.connect(
+                    cls=_player_factory, self_deaf=True
+                )
+            else:
+                player = await target_channel.connect(
+                    cls=wavelink.Player, self_deaf=True
+                )
             player.autoplay = wavelink.AutoPlayMode.partial
             await player.set_volume(_DEFAULT_VOLUME)
             return cast(wavelink.Player, player), None
         except Exception as exc:
-            return None, f"Could not join voice channel: `{_truncate(str(exc), 160)}`"
+            print(f"[Music] Could not join voice in {guild.name}: {exc}")
+            return (
+                None,
+                "I couldn't join your voice channel right now. Please check my permissions and try again.",
+            )
+
+    async def _search_with_fallback(
+        self, query: str, preferred_node: wavelink.Node | None = None
+    ) -> tuple[wavelink.Search | None, str | None]:
+        nodes = self._connected_nodes()
+        if preferred_node is not None and preferred_node.status is wavelink.NodeStatus.CONNECTED:
+            nodes = [preferred_node, *[n for n in nodes if n is not preferred_node]]
+        if not nodes:
+            return None, self._node_error_message()
+
+        sources: list[wavelink.TrackSource | str | None] = (
+            [None] if _is_http_url(query) else list(_search_source_order())
+        )
+        last_error: str | None = None
+
+        for node in nodes:
+            for source in sources:
+                try:
+                    results = await wavelink.Playable.search(
+                        query, source=source, node=node
+                    )
+                except Exception as exc:
+                    last_error = str(exc)
+                    continue
+                if results:
+                    return results, None
+        return None, last_error
 
     async def _search_and_enqueue(
         self,
@@ -1143,17 +1331,14 @@ class Music(commands.Cog):
         if remaining_slots <= 0 and is_active:
             return f"The queue is full (max {_MAX_QUEUE_SIZE} tracks).", None
 
-        try:
-            search_source = None if _is_http_url(cleaned) else _resolve_search_source()
-            results = await wavelink.Playable.search(cleaned, source=search_source)
-        except Exception as exc:
-            return (
-                f"Search failed for `{_truncate(cleaned, 60)}`: "
-                f"`{_truncate(str(exc), 160)}`",
-                None,
-            )
-
+        results, last_error = await self._search_with_fallback(cleaned, player.node)
         if not results:
+            if last_error:
+                print(f"[Music] Search failed for '{cleaned}': {last_error}")
+                return (
+                    f"Couldn't load `{_truncate(cleaned, 60)}` right now. Please try another song or link.",
+                    None,
+                )
             return f"No results found for `{_truncate(cleaned, 60)}`.", None
 
         if home_channel_id is not None:
